@@ -145,6 +145,13 @@ const resolveInside = (base: string, rel: string) => {
   return full === root || full.startsWith(root + path.sep) ? full : null;
 };
 
+const decodePdf = (pdfData: string) => {
+  const clean = pdfData.includes(';base64,') ? pdfData.split(';base64,')[1] : pdfData;
+  const buffer = Buffer.from(clean, 'base64');
+  if (buffer.length > 50 * 1024 * 1024 || buffer.subarray(0, 5).toString() !== '%PDF-') throw new Error('Berkas bukan PDF valid atau melebihi 50MB');
+  return buffer;
+};
+
 const pool = new SqlitePool(path.join(process.cwd(), 'data', 'database.db'));
 
 const app = express();
@@ -665,8 +672,7 @@ app.post('/api/mails', async (req, res) => {
     const db = await readDb();
     let pdfPath = '';
     if (pdfData && pdfName) {
-      const cleanBase64 = pdfData.includes(';base64,') ? pdfData.split(';base64,')[1] : pdfData;
-      const buffer = Buffer.from(cleanBase64, 'base64');
+      const buffer = decodePdf(pdfData);
       const tTerima = metadata.tanggalTerima || new Date().toISOString().split('T')[0];
       const { year, month, day } = parseDateParts(tTerima);
       const relDir = path.join('data', 'uploads', year, month, day).replace(/\\/g, '/');
@@ -703,8 +709,7 @@ app.put('/api/mails/:id', async (req, res) => {
       }
       pdfPath = '';
     } else if (pdfData && pdfName) {
-      const cleanBase64 = pdfData.includes(';base64,') ? pdfData.split(';base64,')[1] : pdfData;
-      const buffer = Buffer.from(cleanBase64, 'base64');
+      const buffer = decodePdf(pdfData);
       const tTerima = metadata.tanggalTerima || new Date().toISOString().split('T')[0];
       const { year, month, day } = parseDateParts(tTerima);
       const relDir = path.join('data', 'uploads', year, month, day).replace(/\\/g, '/');
@@ -742,8 +747,7 @@ app.post('/api/mails/:id/upload', async (req, res) => {
     const existing = mailRes.rows[0];
     const metadata = existing.metadata || {};
 
-    const cleanBase64 = pdfData.includes(';base64,') ? pdfData.split(';base64,')[1] : pdfData;
-    const buffer = Buffer.from(cleanBase64, 'base64');
+    const buffer = decodePdf(pdfData);
 
     const tTerima = metadata.tanggalTerima || new Date().toISOString().split('T')[0];
     const { year, month, day } = parseDateParts(tTerima);
@@ -1569,7 +1573,7 @@ async function startServer() {
     app.use(express.static(dist));
     app.get('*', (req, res) => res.sendFile(path.join(dist, 'index.html')));
   }
-  app.listen(PORT, '0.0.0.0', () => logMessage('INFO', `Server Active on http://localhost:${PORT}`));
+  app.listen(PORT, process.env.HOST || '127.0.0.1', () => logMessage('INFO', `Server Active on http://localhost:${PORT}`));
 }
 
 startServer();
