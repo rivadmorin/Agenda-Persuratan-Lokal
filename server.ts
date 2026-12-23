@@ -11,6 +11,7 @@ import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
 import { exec } from 'child_process';
 import { promisify } from 'util';
+import crypto from 'crypto';
 
 const execPromise = promisify(exec);
 
@@ -124,6 +125,26 @@ dirs.forEach((dir) => {
   }
 });
 
+
+const sessions = new Map<string, { username: string; name: string; role: string; expires: number }>();
+const hashPassword = (password: string) => {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return `scrypt:${salt}:${crypto.scryptSync(password, salt, 64).toString('hex')}`;
+};
+const verifyPassword = (password: string, stored: string) => {
+  if (!stored?.startsWith('scrypt:')) return password === stored;
+  const [, salt, hash] = stored.split(':');
+  const actual = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(hash, 'hex');
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+};
+const storedPassword = (password: string) => password?.startsWith('scrypt:') ? password : hashPassword(password || '');
+const resolveInside = (base: string, rel: string) => {
+  const root = path.resolve(base);
+  const full = path.resolve(root, rel);
+  return full === root || full.startsWith(root + path.sep) ? full : null;
+};
+
 const pool = new SqlitePool(path.join(process.cwd(), 'data', 'database.db'));
 
 const app = express();
@@ -227,11 +248,11 @@ async function restoreDbFromJson(dbData: any) {
       for (const u of dbData.users) {
         await client.query(
           'INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4) ON CONFLICT (username) DO NOTHING',
-          [u.username, u.password, u.name, u.role]
+          [u.username, storedPassword(u.password), u.name, u.role]
         );
       }
     } else {
-      await client.query('INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4)', ['admin', 'admin', 'Administrator', 'admin']);
+      await client.query('INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4)', ['admin', hashPassword('admin'), 'Administrator', 'admin']);
     }
 
     // Restore mails
@@ -419,8 +440,15 @@ function broadcastOnlineUsers() {
 setInterval(broadcastOnlineUsers, 5000);
 
 app.use((req, res, next) => {
-  const { 'x-username': u, 'x-user-name': n, 'x-user-role': r } = req.headers as any;
-  if (u && n && r) activeSessions[u] = { username: u, name: n, role: r, lastActive: Date.now() };
+  if (!req.path.startsWith('/api/') || req.path === '/api/auth/login' || req.path === '/api/network-info') return next();
+  const token = req.headers.cookie?.match(/(?:^|;\s*)session=([^;]+)/)?.[1];
+  const session = token ? sessions.get(token) : undefined;
+  if (!session || session.expires < Date.now()) return res.status(401).json({ message: 'Login diperlukan' });
+  (req as any).user = session;
+  activeSessions[session.username] = { ...session, lastActive: Date.now() };
+  if (session.role !== 'admin' && (req.path.startsWith('/api/users') || req.path.startsWith('/api/backup'))) {
+    return res.status(403).json({ message: 'Khusus administrator' });
+  }
   next();
 });
 
@@ -519,15 +547,25 @@ app.get('/api/network-info/qr', async (req, res) => {
 app.post('/api/auth/login', async (req, res) => {
   const { username, password } = req.body;
   try {
-    const result = await pool.query('SELECT username, name, role FROM users WHERE username = $1 AND password = $2', [username, password]);
-    if (result.rows.length > 0) res.json({ success: true, user: result.rows[0] });
+    const result = await pool.query('SELECT username, password, name, role FROM users WHERE username = $1', [username]);
+    const row = result.rows[0];
+    if (row && verifyPassword(password || '', row.password)) {
+      if (!row.password.startsWith('scrypt:')) await pool.query('UPDATE users SET password = $1 WHERE username = $2', [hashPassword(password), username]);
+      const token = crypto.randomBytes(32).toString('hex');
+      sessions.set(token, { username: row.username, name: row.name, role: row.role, expires: Date.now() + 12 * 60 * 60 * 1000 });
+      res.setHeader('Set-Cookie', `session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`);
+      res.json({ success: true, user: { username: row.username, name: row.name, role: row.role } });
+    }
     else res.status(401).json({ success: false, message: 'Login gagal' });
   } catch (err) { res.status(500).json({ message: 'DB error' }); }
 });
 
 app.post('/api/auth/logout', (req, res) => {
-  const { username } = req.body;
+  const token = req.headers.cookie?.match(/(?:^|;\s*)session=([^;]+)/)?.[1];
+  if (token) sessions.delete(token);
+  const username = (req as any).user?.username;
   if (username) delete activeSessions[username];
+  res.setHeader('Set-Cookie', 'session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
   broadcastOnlineUsers();
   res.json({ success: true });
 });
@@ -543,7 +581,7 @@ app.get('/api/users', async (req, res) => {
 app.post('/api/users', async (req, res) => {
   const { username, name, role, password } = req.body;
   try {
-    await pool.query('INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4)', [username, password, name, role]);
+    await pool.query('INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4)', [username, hashPassword(password), name, role]);
     res.json({ success: true });
   } catch (err: any) {
     if (err.code === '23505') res.status(400).json({ message: 'Username sudah ada' });
@@ -555,7 +593,7 @@ app.put('/api/users/:username', async (req, res) => {
   const { username } = req.params;
   const { name, role, password } = req.body;
   try {
-    if (password) await pool.query('UPDATE users SET name = $1, role = $2, password = $3 WHERE username = $4', [name, role, password, username]);
+    if (password) await pool.query('UPDATE users SET name = $1, role = $2, password = $3 WHERE username = $4', [name, role, hashPassword(password), username]);
     else await pool.query('UPDATE users SET name = $1, role = $2 WHERE username = $3', [name, role, username]);
     res.json({ success: true });
   } catch (err) { res.status(500).send(); }
@@ -1232,7 +1270,8 @@ app.post('/api/backup/restore-local', async (req, res) => {
       for (const [relPath, file] of Object.entries(zip.files)) {
         if (relPath.startsWith('uploads/') && !file.dir) {
           const cleanRel = relPath.substring('uploads/'.length);
-          const destPath = path.join(uploadsDir, cleanRel);
+          const destPath = resolveInside(uploadsDir, cleanRel);
+          if (!destPath) continue;
           const destDir = path.dirname(destPath);
           if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
           fs.writeFileSync(destPath, await file.async('nodebuffer'));
@@ -1273,7 +1312,8 @@ app.post('/api/backup/import-zip', express.raw({ type: 'application/zip', limit:
     for (const [relPath, file] of Object.entries(zip.files)) {
       if (relPath.startsWith('uploads/') && !file.dir) {
         const cleanRel = relPath.substring('uploads/'.length);
-        const destPath = path.join(uploadsDir, cleanRel);
+        const destPath = resolveInside(uploadsDir, cleanRel);
+        if (!destPath) continue;
         const destDir = path.dirname(destPath);
         if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
         fs.writeFileSync(destPath, await file.async('nodebuffer'));
@@ -1293,7 +1333,7 @@ app.post('/api/backup/clear', async (req, res) => {
       await client.query('BEGIN');
       await client.query('TRUNCATE TABLE mails, config, users CASCADE');
       await client.query('INSERT INTO config (data) VALUES ($1)', [defaultDbConfig]);
-      await client.query('INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4)', ['admin', 'admin', 'Administrator', 'admin']);
+      await client.query('INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4)', ['admin', hashPassword('admin'), 'Administrator', 'admin']);
       await client.query('COMMIT');
     } catch (dbErr) {
       await client.query('ROLLBACK');
@@ -1473,9 +1513,10 @@ app.get('/api/backup/stats', async (req, res) => {
 
 // Files
 app.get('/api/files/*', (req, res) => {
-  const rel = (req.params as any)[0];
-  const full = path.join(process.cwd(), rel.startsWith('data/') ? '' : 'data', rel);
-  if (fs.existsSync(full)) res.sendFile(full);
+  const rel = decodeURIComponent((req.params as any)[0] || '');
+  const clean = rel.replace(/^data\//, '').replace(/^uploads\//, '');
+  const full = resolveInside(path.join(process.cwd(), 'data', 'uploads'), clean);
+  if (full && fs.existsSync(full) && fs.statSync(full).isFile()) res.sendFile(full);
   else res.status(404).send();
 });
 
@@ -1496,7 +1537,7 @@ async function initDb() {
     const configCheck = await client.query('SELECT count(*) FROM config');
     if (parseInt(configCheck.rows[0].count) === 0) await client.query('INSERT INTO config (data) VALUES ($1)', [defaultDbConfig]);
     const userCheck = await client.query('SELECT count(*) FROM users');
-    if (parseInt(userCheck.rows[0].count) === 0) await client.query('INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4)', ['admin', 'admin', 'Administrator', 'admin']);
+    if (parseInt(userCheck.rows[0].count) === 0) await client.query('INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4)', ['admin', hashPassword('admin'), 'Administrator', 'admin']);
     logMessage('INFO', 'SQLite Ready');
   } catch (err: any) {
     logMessage('ERROR', `SQLite Failure: ${err.message}`);
