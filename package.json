@@ -5,11 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "cp node_modules/tsx/node_modules/@esbuild/linux-x64/bin/esbuild /tmp/esbuild-tsx 2>/dev/null; chmod +x /tmp/esbuild-tsx 2>/dev/null; ESBUILD_BINARY_PATH=/tmp/esbuild-tsx node node_modules/tsx/dist/cli.mjs server.ts",
-    "build": "cp node_modules/@esbuild/linux-x64/bin/esbuild /tmp/esbuild-main 2>/dev/null; chmod +x /tmp/esbuild-main 2>/dev/null; ESBUILD_BINARY_PATH=/tmp/esbuild-main node node_modules/vite/bin/vite.js build && ESBUILD_BINARY_PATH=/tmp/esbuild-main esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
+    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
     "start": "NODE_ENV=production node dist/server.cjs",
     "clean": "rm -rf dist server.js",
     "lint": "node node_modules/typescript/bin/tsc --noEmit",
-    "test": "cp node_modules/@esbuild/linux-x64/bin/esbuild /tmp/esbuild-main 2>/dev/null; chmod +x /tmp/esbuild-main 2>/dev/null; ESBUILD_BINARY_PATH=/tmp/esbuild-main node node_modules/vitest/vitest.mjs run"
+    "test": "vitest run"
   },
   "dependencies": {
     "@fontsource-variable/material-symbols-outlined": "^5.2.45",
