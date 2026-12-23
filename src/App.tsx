@@ -158,6 +158,7 @@ export default function App() {
   const fetchConfig = async () => {
     try {
       const res = await fetch('/api/config');
+      if (res.status === 401) { localStorage.removeItem('currentUser'); setCurrentUser(null); }
       if (res.ok) {
         const data = await res.json();
         setConfig(data);
@@ -212,6 +213,9 @@ export default function App() {
   const handleLoginSuccess = (user: User) => {
     localStorage.setItem('currentUser', JSON.stringify(user));
     setCurrentUser(user);
+    fetchConfig();
+    fetchMails();
+    setupSSE();
   };
 
   const handleLogout = async () => {

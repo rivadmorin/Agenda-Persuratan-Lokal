@@ -130,3 +130,6 @@ Untuk menjalankan linting dan pemeriksaan tipe TypeScript:
 ```bash
 npm run lint
 ```
+
+
+> Server default bind `127.0.0.1`. Untuk akses LAN/QR jalankan dengan `HOST=0.0.0.0`; link file tetap butuh login.

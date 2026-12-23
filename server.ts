@@ -127,12 +127,13 @@ dirs.forEach((dir) => {
 
 
 const sessions = new Map<string, { username: string; name: string; role: string; expires: number }>();
-const hashPassword = (password: string) => {
+const hashPassword = (password: string) => { if (typeof password !== 'string' || !password) throw new Error('Password wajib diisi');
   const salt = crypto.randomBytes(16).toString('hex');
   return `scrypt:${salt}:${crypto.scryptSync(password, salt, 64).toString('hex')}`;
 };
 const verifyPassword = (password: string, stored: string) => {
-  if (!stored?.startsWith('scrypt:')) return password === stored;
+  if (typeof password !== 'string' || typeof stored !== 'string') return false;
+  if (!stored.startsWith('scrypt:')) return password === stored;
   const [, salt, hash] = stored.split(':');
   const actual = crypto.scryptSync(password, salt, 64);
   const expected = Buffer.from(hash, 'hex');
@@ -145,11 +146,19 @@ const resolveInside = (base: string, rel: string) => {
   return full === root || full.startsWith(root + path.sep) ? full : null;
 };
 
-const decodePdf = (pdfData: string) => {
+const decodePdf = (pdfData: string) => { if (typeof pdfData !== 'string' || !pdfData) throw new Error('Data PDF kosong');
   const clean = pdfData.includes(';base64,') ? pdfData.split(';base64,')[1] : pdfData;
   const buffer = Buffer.from(clean, 'base64');
   if (buffer.length > 50 * 1024 * 1024 || buffer.subarray(0, 5).toString() !== '%PDF-') throw new Error('Berkas bukan PDF valid atau melebihi 50MB');
   return buffer;
+};
+
+const revokeSessions = (username?: string) => {
+  for (const [token, session] of sessions) if (!username || session.username === username) sessions.delete(token);
+};
+const uploadsPath = (pdfPath: string) => {
+  const clean = String(pdfPath || '').replace(/^data\//, '').replace(/^uploads\//, '');
+  return resolveInside(path.join(process.cwd(), 'data', 'uploads'), clean);
 };
 
 const pool = new SqlitePool(path.join(process.cwd(), 'data', 'database.db'));
@@ -237,7 +246,7 @@ async function readDb() {
   }
 }
 
-async function restoreDbFromJson(dbData: any) {
+async function restoreDbFromJson(dbData: any) { revokeSessions();
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -311,7 +320,7 @@ async function generateBackupFile(includePdf: boolean, type: 'manual' | 'auto' |
 function saveSidecarMeta(mail: any) {
   if (!mail || !mail.pdfPath) return;
   try {
-    const fullPath = path.join(process.cwd(), mail.pdfPath);
+    const fullPath = uploadsPath(mail.pdfPath); if (!fullPath) return;
     const metaPath = fullPath + '.json';
     const metaDir = path.dirname(metaPath);
     if (!fs.existsSync(metaDir)) fs.mkdirSync(metaDir, { recursive: true });
@@ -322,7 +331,7 @@ function saveSidecarMeta(mail: any) {
 function deleteSidecarMeta(pdfPath: string) {
   if (!pdfPath) return;
   try {
-    const metaPath = path.join(process.cwd(), pdfPath) + '.json';
+    const metaBase = uploadsPath(pdfPath); if (!metaBase) return; const metaPath = metaBase + '.json';
     if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath);
   } catch (err) {}
 }
@@ -330,8 +339,8 @@ function deleteSidecarMeta(pdfPath: string) {
 function renameSidecarMeta(oldPdfPath: string, newPdfPath: string) {
   if (!oldPdfPath || !newPdfPath || oldPdfPath === newPdfPath) return;
   try {
-    const oldMetaPath = path.join(process.cwd(), oldPdfPath) + '.json';
-    const newMetaPath = path.join(process.cwd(), newPdfPath) + '.json';
+    const oldMetaBase = uploadsPath(oldPdfPath); if (!oldMetaBase) return; const oldMetaPath = oldMetaBase + '.json';
+    const newMetaBase = uploadsPath(newPdfPath); if (!newMetaBase) return; const newMetaPath = newMetaBase + '.json';
     if (fs.existsSync(oldMetaPath)) {
       const newMetaDir = path.dirname(newMetaPath);
       if (!fs.existsSync(newMetaDir)) fs.mkdirSync(newMetaDir, { recursive: true });
@@ -377,16 +386,16 @@ function parseDateParts(dateStr: string) {
   if (dateStr.includes('/')) {
     const parts = dateStr.split('/');
     return {
-      day: parts[0] || fallback[2],
-      month: parts[1] || fallback[1],
-      year: parts[2] || fallback[0]
+      day: (parts[0] || '').replace(/\D/g, '').slice(0, 2) || fallback[2],
+      month: (parts[1] || '').replace(/\D/g, '').slice(0, 2) || fallback[1],
+      year: (parts[2] || '').replace(/\D/g, '').slice(0, 4) || fallback[0]
     };
   } else {
     const parts = dateStr.split('-');
     return {
-      year: parts[0] || fallback[0],
-      month: parts[1] || fallback[1],
-      day: parts[2] || fallback[2]
+      year: (parts[0] || '').replace(/\D/g, '').slice(0, 4) || fallback[0],
+      month: (parts[1] || '').replace(/\D/g, '').slice(0, 2) || fallback[1],
+      day: (parts[2] || '').replace(/\D/g, '').slice(0, 2) || fallback[2]
     };
   }
 }
@@ -453,7 +462,7 @@ app.use((req, res, next) => {
   if (!session || session.expires < Date.now()) return res.status(401).json({ message: 'Login diperlukan' });
   (req as any).user = session;
   activeSessions[session.username] = { ...session, lastActive: Date.now() };
-  if (session.role !== 'admin' && (req.path.startsWith('/api/users') || req.path.startsWith('/api/backup'))) {
+  if (session.role !== 'admin' && (req.path.startsWith('/api/users') || req.path.startsWith('/api/backup') || (req.method !== 'GET' && req.path.startsWith('/api/config')))) {
     return res.status(403).json({ message: 'Khusus administrator' });
   }
   next();
@@ -596,7 +605,7 @@ app.post('/api/users', async (req, res) => {
   }
 });
 
-app.put('/api/users/:username', async (req, res) => {
+app.put('/api/users/:username', async (req, res) => { revokeSessions(req.params.username);
   const { username } = req.params;
   const { name, role, password } = req.body;
   try {
@@ -606,7 +615,7 @@ app.put('/api/users/:username', async (req, res) => {
   } catch (err) { res.status(500).send(); }
 });
 
-app.delete('/api/users/:username', async (req, res) => {
+app.delete('/api/users/:username', async (req, res) => { revokeSessions(req.params.username);
   const { username } = req.params;
   if (username === 'admin') return res.status(400).send();
   try {
@@ -703,8 +712,8 @@ app.put('/api/mails/:id', async (req, res) => {
     let pdfPath = existing.pdf_path;
     if (deletePdf) {
       if (pdfPath) {
-        const full = path.join(process.cwd(), pdfPath);
-        if (fs.existsSync(full)) fs.unlinkSync(full);
+        const full = uploadsPath(pdfPath);
+        if (full && fs.existsSync(full)) fs.unlinkSync(full);
         deleteSidecarMeta(pdfPath);
       }
       pdfPath = '';
@@ -718,8 +727,8 @@ app.put('/api/mails/:id', async (req, res) => {
       const formatted = getFormattedPdfName(db.config, metadata, pdfName);
       const newRel = path.join(relDir, formatted).replace(/\\/g, '/');
       if (existing.pdf_path && existing.pdf_path !== newRel) {
-        const oldFull = path.join(process.cwd(), existing.pdf_path);
-        if (fs.existsSync(oldFull)) fs.unlinkSync(oldFull);
+        const oldFull = uploadsPath(existing.pdf_path);
+        if (oldFull && fs.existsSync(oldFull)) fs.unlinkSync(oldFull);
         deleteSidecarMeta(existing.pdf_path);
       }
       fs.writeFileSync(path.join(absDir, formatted), buffer);
@@ -773,8 +782,8 @@ app.delete('/api/mails/:id', async (req, res) => {
   try {
     const resMail = await pool.query('SELECT pdf_path FROM mails WHERE id = $1', [req.params.id]);
     if (resMail.rows.length > 0 && resMail.rows[0].pdf_path) {
-      const full = path.join(process.cwd(), resMail.rows[0].pdf_path);
-      if (fs.existsSync(full)) fs.unlinkSync(full);
+      const full = uploadsPath(resMail.rows[0].pdf_path);
+      if (full && fs.existsSync(full)) fs.unlinkSync(full);
       deleteSidecarMeta(resMail.rows[0].pdf_path);
     }
     await pool.query('DELETE FROM mails WHERE id = $1', [req.params.id]);
@@ -911,7 +920,7 @@ app.post('/api/pdf/batch-download', async (req, res) => {
     const db = await readDb();
     const zip = new JSZip();
     db.mails.filter((m: any) => mailIds.includes(m.id) && m.pdfPath).forEach((m: any) => {
-      const full = path.join(process.cwd(), m.pdfPath);
+      const full = uploadsPath(m.pdfPath);
       if (fs.existsSync(full)) zip.file(path.basename(m.pdfPath), fs.readFileSync(full));
     });
     res.send(await zip.generateAsync({ type: 'nodebuffer' }));
@@ -1457,7 +1466,7 @@ app.get('/api/backup/integrity', async (req, res) => {
     const db = await readDb();
     const missing: any[] = [];
     db.mails.forEach((m: any) => {
-      if (m.pdfPath && !fs.existsSync(path.join(process.cwd(), m.pdfPath))) missing.push(m);
+      if (m.pdfPath && !(uploadsPath(m.pdfPath) && fs.existsSync(uploadsPath(m.pdfPath)!))) missing.push(m);
     });
     res.json({ success: true, missingCount: missing.length, missing });
   } catch (err) { res.status(500).send(); }
