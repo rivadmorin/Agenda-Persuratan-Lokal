@@ -11,6 +11,7 @@ import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
 import { exec } from 'child_process';
 import { promisify } from 'util';
+import crypto from 'crypto';
 
 const execPromise = promisify(exec);
 
@@ -124,6 +125,42 @@ dirs.forEach((dir) => {
   }
 });
 
+
+const sessions = new Map<string, { username: string; name: string; role: string; expires: number }>();
+const hashPassword = (password: string) => { if (typeof password !== 'string' || !password) throw new Error('Password wajib diisi');
+  const salt = crypto.randomBytes(16).toString('hex');
+  return `scrypt:${salt}:${crypto.scryptSync(password, salt, 64).toString('hex')}`;
+};
+const verifyPassword = (password: string, stored: string) => {
+  if (typeof password !== 'string' || typeof stored !== 'string') return false;
+  if (!stored.startsWith('scrypt:')) return password === stored;
+  const [, salt, hash] = stored.split(':');
+  const actual = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(hash, 'hex');
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+};
+const storedPassword = (password: string) => password?.startsWith('scrypt:') ? password : hashPassword(password || '');
+const resolveInside = (base: string, rel: string) => {
+  const root = path.resolve(base);
+  const full = path.resolve(root, rel);
+  return full === root || full.startsWith(root + path.sep) ? full : null;
+};
+
+const decodePdf = (pdfData: string) => { if (typeof pdfData !== 'string' || !pdfData) throw new Error('Data PDF kosong');
+  const clean = pdfData.includes(';base64,') ? pdfData.split(';base64,')[1] : pdfData;
+  const buffer = Buffer.from(clean, 'base64');
+  if (buffer.length > 50 * 1024 * 1024 || buffer.subarray(0, 5).toString() !== '%PDF-') throw new Error('Berkas bukan PDF valid atau melebihi 50MB');
+  return buffer;
+};
+
+const revokeSessions = (username?: string) => {
+  for (const [token, session] of sessions) if (!username || session.username === username) sessions.delete(token);
+};
+const uploadsPath = (pdfPath: string) => {
+  const clean = String(pdfPath || '').replace(/^data\//, '').replace(/^uploads\//, '');
+  return resolveInside(path.join(process.cwd(), 'data', 'uploads'), clean);
+};
+
 const pool = new SqlitePool(path.join(process.cwd(), 'data', 'database.db'));
 
 const app = express();
@@ -209,7 +246,7 @@ async function readDb() {
   }
 }
 
-async function restoreDbFromJson(dbData: any) {
+async function restoreDbFromJson(dbData: any) { revokeSessions();
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -227,11 +264,11 @@ async function restoreDbFromJson(dbData: any) {
       for (const u of dbData.users) {
         await client.query(
           'INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4) ON CONFLICT (username) DO NOTHING',
-          [u.username, u.password, u.name, u.role]
+          [u.username, storedPassword(u.password), u.name, u.role]
         );
       }
     } else {
-      await client.query('INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4)', ['admin', 'admin', 'Administrator', 'admin']);
+      await client.query('INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4)', ['admin', hashPassword('admin'), 'Administrator', 'admin']);
     }
 
     // Restore mails
@@ -283,7 +320,7 @@ async function generateBackupFile(includePdf: boolean, type: 'manual' | 'auto' |
 function saveSidecarMeta(mail: any) {
   if (!mail || !mail.pdfPath) return;
   try {
-    const fullPath = path.join(process.cwd(), mail.pdfPath);
+    const fullPath = uploadsPath(mail.pdfPath); if (!fullPath) return;
     const metaPath = fullPath + '.json';
     const metaDir = path.dirname(metaPath);
     if (!fs.existsSync(metaDir)) fs.mkdirSync(metaDir, { recursive: true });
@@ -294,7 +331,7 @@ function saveSidecarMeta(mail: any) {
 function deleteSidecarMeta(pdfPath: string) {
   if (!pdfPath) return;
   try {
-    const metaPath = path.join(process.cwd(), pdfPath) + '.json';
+    const metaBase = uploadsPath(pdfPath); if (!metaBase) return; const metaPath = metaBase + '.json';
     if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath);
   } catch (err) {}
 }
@@ -302,8 +339,8 @@ function deleteSidecarMeta(pdfPath: string) {
 function renameSidecarMeta(oldPdfPath: string, newPdfPath: string) {
   if (!oldPdfPath || !newPdfPath || oldPdfPath === newPdfPath) return;
   try {
-    const oldMetaPath = path.join(process.cwd(), oldPdfPath) + '.json';
-    const newMetaPath = path.join(process.cwd(), newPdfPath) + '.json';
+    const oldMetaBase = uploadsPath(oldPdfPath); if (!oldMetaBase) return; const oldMetaPath = oldMetaBase + '.json';
+    const newMetaBase = uploadsPath(newPdfPath); if (!newMetaBase) return; const newMetaPath = newMetaBase + '.json';
     if (fs.existsSync(oldMetaPath)) {
       const newMetaDir = path.dirname(newMetaPath);
       if (!fs.existsSync(newMetaDir)) fs.mkdirSync(newMetaDir, { recursive: true });
@@ -349,16 +386,16 @@ function parseDateParts(dateStr: string) {
   if (dateStr.includes('/')) {
     const parts = dateStr.split('/');
     return {
-      day: parts[0] || fallback[2],
-      month: parts[1] || fallback[1],
-      year: parts[2] || fallback[0]
+      day: (parts[0] || '').replace(/\D/g, '').slice(0, 2) || fallback[2],
+      month: (parts[1] || '').replace(/\D/g, '').slice(0, 2) || fallback[1],
+      year: (parts[2] || '').replace(/\D/g, '').slice(0, 4) || fallback[0]
     };
   } else {
     const parts = dateStr.split('-');
     return {
-      year: parts[0] || fallback[0],
-      month: parts[1] || fallback[1],
-      day: parts[2] || fallback[2]
+      year: (parts[0] || '').replace(/\D/g, '').slice(0, 4) || fallback[0],
+      month: (parts[1] || '').replace(/\D/g, '').slice(0, 2) || fallback[1],
+      day: (parts[2] || '').replace(/\D/g, '').slice(0, 2) || fallback[2]
     };
   }
 }
@@ -419,8 +456,15 @@ function broadcastOnlineUsers() {
 setInterval(broadcastOnlineUsers, 5000);
 
 app.use((req, res, next) => {
-  const { 'x-username': u, 'x-user-name': n, 'x-user-role': r } = req.headers as any;
-  if (u && n && r) activeSessions[u] = { username: u, name: n, role: r, lastActive: Date.now() };
+  if (!req.path.startsWith('/api/') || req.path === '/api/auth/login' || req.path === '/api/network-info') return next();
+  const token = req.headers.cookie?.match(/(?:^|;\s*)session=([^;]+)/)?.[1];
+  const session = token ? sessions.get(token) : undefined;
+  if (!session || session.expires < Date.now()) return res.status(401).json({ message: 'Login diperlukan' });
+  (req as any).user = session;
+  activeSessions[session.username] = { ...session, lastActive: Date.now() };
+  if (session.role !== 'admin' && (req.path.startsWith('/api/users') || req.path.startsWith('/api/backup') || (req.method !== 'GET' && req.path.startsWith('/api/config')))) {
+    return res.status(403).json({ message: 'Khusus administrator' });
+  }
   next();
 });
 
@@ -519,15 +563,25 @@ app.get('/api/network-info/qr', async (req, res) => {
 app.post('/api/auth/login', async (req, res) => {
   const { username, password } = req.body;
   try {
-    const result = await pool.query('SELECT username, name, role FROM users WHERE username = $1 AND password = $2', [username, password]);
-    if (result.rows.length > 0) res.json({ success: true, user: result.rows[0] });
+    const result = await pool.query('SELECT username, password, name, role FROM users WHERE username = $1', [username]);
+    const row = result.rows[0];
+    if (row && verifyPassword(password || '', row.password)) {
+      if (!row.password.startsWith('scrypt:')) await pool.query('UPDATE users SET password = $1 WHERE username = $2', [hashPassword(password), username]);
+      const token = crypto.randomBytes(32).toString('hex');
+      sessions.set(token, { username: row.username, name: row.name, role: row.role, expires: Date.now() + 12 * 60 * 60 * 1000 });
+      res.setHeader('Set-Cookie', `session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`);
+      res.json({ success: true, user: { username: row.username, name: row.name, role: row.role } });
+    }
     else res.status(401).json({ success: false, message: 'Login gagal' });
   } catch (err) { res.status(500).json({ message: 'DB error' }); }
 });
 
 app.post('/api/auth/logout', (req, res) => {
-  const { username } = req.body;
+  const token = req.headers.cookie?.match(/(?:^|;\s*)session=([^;]+)/)?.[1];
+  if (token) sessions.delete(token);
+  const username = (req as any).user?.username;
   if (username) delete activeSessions[username];
+  res.setHeader('Set-Cookie', 'session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
   broadcastOnlineUsers();
   res.json({ success: true });
 });
@@ -543,7 +597,7 @@ app.get('/api/users', async (req, res) => {
 app.post('/api/users', async (req, res) => {
   const { username, name, role, password } = req.body;
   try {
-    await pool.query('INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4)', [username, password, name, role]);
+    await pool.query('INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4)', [username, hashPassword(password), name, role]);
     res.json({ success: true });
   } catch (err: any) {
     if (err.code === '23505') res.status(400).json({ message: 'Username sudah ada' });
@@ -551,17 +605,17 @@ app.post('/api/users', async (req, res) => {
   }
 });
 
-app.put('/api/users/:username', async (req, res) => {
+app.put('/api/users/:username', async (req, res) => { revokeSessions(req.params.username);
   const { username } = req.params;
   const { name, role, password } = req.body;
   try {
-    if (password) await pool.query('UPDATE users SET name = $1, role = $2, password = $3 WHERE username = $4', [name, role, password, username]);
+    if (password) await pool.query('UPDATE users SET name = $1, role = $2, password = $3 WHERE username = $4', [name, role, hashPassword(password), username]);
     else await pool.query('UPDATE users SET name = $1, role = $2 WHERE username = $3', [name, role, username]);
     res.json({ success: true });
   } catch (err) { res.status(500).send(); }
 });
 
-app.delete('/api/users/:username', async (req, res) => {
+app.delete('/api/users/:username', async (req, res) => { revokeSessions(req.params.username);
   const { username } = req.params;
   if (username === 'admin') return res.status(400).send();
   try {
@@ -627,8 +681,7 @@ app.post('/api/mails', async (req, res) => {
     const db = await readDb();
     let pdfPath = '';
     if (pdfData && pdfName) {
-      const cleanBase64 = pdfData.includes(';base64,') ? pdfData.split(';base64,')[1] : pdfData;
-      const buffer = Buffer.from(cleanBase64, 'base64');
+      const buffer = decodePdf(pdfData);
       const tTerima = metadata.tanggalTerima || new Date().toISOString().split('T')[0];
       const { year, month, day } = parseDateParts(tTerima);
       const relDir = path.join('data', 'uploads', year, month, day).replace(/\\/g, '/');
@@ -659,14 +712,13 @@ app.put('/api/mails/:id', async (req, res) => {
     let pdfPath = existing.pdf_path;
     if (deletePdf) {
       if (pdfPath) {
-        const full = path.join(process.cwd(), pdfPath);
-        if (fs.existsSync(full)) fs.unlinkSync(full);
+        const full = uploadsPath(pdfPath);
+        if (full && fs.existsSync(full)) fs.unlinkSync(full);
         deleteSidecarMeta(pdfPath);
       }
       pdfPath = '';
     } else if (pdfData && pdfName) {
-      const cleanBase64 = pdfData.includes(';base64,') ? pdfData.split(';base64,')[1] : pdfData;
-      const buffer = Buffer.from(cleanBase64, 'base64');
+      const buffer = decodePdf(pdfData);
       const tTerima = metadata.tanggalTerima || new Date().toISOString().split('T')[0];
       const { year, month, day } = parseDateParts(tTerima);
       const relDir = path.join('data', 'uploads', year, month, day).replace(/\\/g, '/');
@@ -675,8 +727,8 @@ app.put('/api/mails/:id', async (req, res) => {
       const formatted = getFormattedPdfName(db.config, metadata, pdfName);
       const newRel = path.join(relDir, formatted).replace(/\\/g, '/');
       if (existing.pdf_path && existing.pdf_path !== newRel) {
-        const oldFull = path.join(process.cwd(), existing.pdf_path);
-        if (fs.existsSync(oldFull)) fs.unlinkSync(oldFull);
+        const oldFull = uploadsPath(existing.pdf_path);
+        if (oldFull && fs.existsSync(oldFull)) fs.unlinkSync(oldFull);
         deleteSidecarMeta(existing.pdf_path);
       }
       fs.writeFileSync(path.join(absDir, formatted), buffer);
@@ -704,8 +756,7 @@ app.post('/api/mails/:id/upload', async (req, res) => {
     const existing = mailRes.rows[0];
     const metadata = existing.metadata || {};
 
-    const cleanBase64 = pdfData.includes(';base64,') ? pdfData.split(';base64,')[1] : pdfData;
-    const buffer = Buffer.from(cleanBase64, 'base64');
+    const buffer = decodePdf(pdfData);
 
     const tTerima = metadata.tanggalTerima || new Date().toISOString().split('T')[0];
     const { year, month, day } = parseDateParts(tTerima);
@@ -731,8 +782,8 @@ app.delete('/api/mails/:id', async (req, res) => {
   try {
     const resMail = await pool.query('SELECT pdf_path FROM mails WHERE id = $1', [req.params.id]);
     if (resMail.rows.length > 0 && resMail.rows[0].pdf_path) {
-      const full = path.join(process.cwd(), resMail.rows[0].pdf_path);
-      if (fs.existsSync(full)) fs.unlinkSync(full);
+      const full = uploadsPath(resMail.rows[0].pdf_path);
+      if (full && fs.existsSync(full)) fs.unlinkSync(full);
       deleteSidecarMeta(resMail.rows[0].pdf_path);
     }
     await pool.query('DELETE FROM mails WHERE id = $1', [req.params.id]);
@@ -869,7 +920,7 @@ app.post('/api/pdf/batch-download', async (req, res) => {
     const db = await readDb();
     const zip = new JSZip();
     db.mails.filter((m: any) => mailIds.includes(m.id) && m.pdfPath).forEach((m: any) => {
-      const full = path.join(process.cwd(), m.pdfPath);
+      const full = uploadsPath(m.pdfPath);
       if (fs.existsSync(full)) zip.file(path.basename(m.pdfPath), fs.readFileSync(full));
     });
     res.send(await zip.generateAsync({ type: 'nodebuffer' }));
@@ -1232,7 +1283,8 @@ app.post('/api/backup/restore-local', async (req, res) => {
       for (const [relPath, file] of Object.entries(zip.files)) {
         if (relPath.startsWith('uploads/') && !file.dir) {
           const cleanRel = relPath.substring('uploads/'.length);
-          const destPath = path.join(uploadsDir, cleanRel);
+          const destPath = resolveInside(uploadsDir, cleanRel);
+          if (!destPath) continue;
           const destDir = path.dirname(destPath);
           if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
           fs.writeFileSync(destPath, await file.async('nodebuffer'));
@@ -1273,7 +1325,8 @@ app.post('/api/backup/import-zip', express.raw({ type: 'application/zip', limit:
     for (const [relPath, file] of Object.entries(zip.files)) {
       if (relPath.startsWith('uploads/') && !file.dir) {
         const cleanRel = relPath.substring('uploads/'.length);
-        const destPath = path.join(uploadsDir, cleanRel);
+        const destPath = resolveInside(uploadsDir, cleanRel);
+        if (!destPath) continue;
         const destDir = path.dirname(destPath);
         if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
         fs.writeFileSync(destPath, await file.async('nodebuffer'));
@@ -1293,7 +1346,7 @@ app.post('/api/backup/clear', async (req, res) => {
       await client.query('BEGIN');
       await client.query('TRUNCATE TABLE mails, config, users CASCADE');
       await client.query('INSERT INTO config (data) VALUES ($1)', [defaultDbConfig]);
-      await client.query('INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4)', ['admin', 'admin', 'Administrator', 'admin']);
+      await client.query('INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4)', ['admin', hashPassword('admin'), 'Administrator', 'admin']);
       await client.query('COMMIT');
     } catch (dbErr) {
       await client.query('ROLLBACK');
@@ -1413,7 +1466,7 @@ app.get('/api/backup/integrity', async (req, res) => {
     const db = await readDb();
     const missing: any[] = [];
     db.mails.forEach((m: any) => {
-      if (m.pdfPath && !fs.existsSync(path.join(process.cwd(), m.pdfPath))) missing.push(m);
+      if (m.pdfPath && !(uploadsPath(m.pdfPath) && fs.existsSync(uploadsPath(m.pdfPath)!))) missing.push(m);
     });
     res.json({ success: true, missingCount: missing.length, missing });
   } catch (err) { res.status(500).send(); }
@@ -1473,9 +1526,10 @@ app.get('/api/backup/stats', async (req, res) => {
 
 // Files
 app.get('/api/files/*', (req, res) => {
-  const rel = (req.params as any)[0];
-  const full = path.join(process.cwd(), rel.startsWith('data/') ? '' : 'data', rel);
-  if (fs.existsSync(full)) res.sendFile(full);
+  const rel = decodeURIComponent((req.params as any)[0] || '');
+  const clean = rel.replace(/^data\//, '').replace(/^uploads\//, '');
+  const full = resolveInside(path.join(process.cwd(), 'data', 'uploads'), clean);
+  if (full && fs.existsSync(full) && fs.statSync(full).isFile()) res.sendFile(full);
   else res.status(404).send();
 });
 
@@ -1496,7 +1550,7 @@ async function initDb() {
     const configCheck = await client.query('SELECT count(*) FROM config');
     if (parseInt(configCheck.rows[0].count) === 0) await client.query('INSERT INTO config (data) VALUES ($1)', [defaultDbConfig]);
     const userCheck = await client.query('SELECT count(*) FROM users');
-    if (parseInt(userCheck.rows[0].count) === 0) await client.query('INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4)', ['admin', 'admin', 'Administrator', 'admin']);
+    if (parseInt(userCheck.rows[0].count) === 0) await client.query('INSERT INTO users (username, password, name, role) VALUES ($1, $2, $3, $4)', ['admin', hashPassword('admin'), 'Administrator', 'admin']);
     logMessage('INFO', 'SQLite Ready');
   } catch (err: any) {
     logMessage('ERROR', `SQLite Failure: ${err.message}`);
@@ -1528,7 +1582,7 @@ async function startServer() {
     app.use(express.static(dist));
     app.get('*', (req, res) => res.sendFile(path.join(dist, 'index.html')));
   }
-  app.listen(PORT, '0.0.0.0', () => logMessage('INFO', `Server Active on http://localhost:${PORT}`));
+  app.listen(PORT, process.env.HOST || '127.0.0.1', () => logMessage('INFO', `Server Active on http://localhost:${PORT}`));
 }
 
 startServer();
