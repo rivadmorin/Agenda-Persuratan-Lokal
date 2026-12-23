@@ -1528,7 +1528,7 @@ async function startServer() {
     app.use(express.static(dist));
     app.get('*', (req, res) => res.sendFile(path.join(dist, 'index.html')));
   }
-  app.listen(PORT, '0.0.0.0', () => logMessage('INFO', `Server Active on http://localhost:${PORT}`));
+  app.listen(PORT, process.env.HOST || '127.0.0.1', () => logMessage('INFO', `Server Active on http://localhost:${PORT}`));
 }
 
 startServer();
